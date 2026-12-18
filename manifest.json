@@ -1,0 +1,16 @@
+{
+ "format": "gzip(u32 jsLen, u32 wasmLen, js, wasm)",
+ "compressed_size": 1761983,
+ "sha256": "f847d2c94c106cf3fba15b6a99ae4939398cfb41ad5a5a4ed934a8b4f4f0f665",
+ "raw_size": 6674487,
+ "chunks": [
+  {
+   "name": "powder-000.bin",
+   "size": 1048576
+  },
+  {
+   "name": "powder-001.bin",
+   "size": 713407
+  }
+ ]
+}
