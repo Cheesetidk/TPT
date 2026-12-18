@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The Powder Toy</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="claude:search" content="The Powder Toy, the falling-sand physics sandbox game, running in the browser as WebAssembly. Loads its compressed data chunks, then starts the simulator on a canvas. Dark minimal loader page with a progress bar.">
+<style>
+	:root { color-scheme: dark; --bg:#0b0d10; --fg:#d7dbe0; --dim:#7c8590; --accent:#e8a33d; }
+	html, body { height:100%; margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+	body { display:flex; align-items:center; justify-content:center; flex-direction:column; }
+	#loader { width:min(360px, 86vw); text-align:center; }
+	#loader h1 { font-size:20px; font-weight:600; margin:0 0 4px; }
+	#status { color:var(--dim); min-height:1.5em; margin:6px 0 14px; }
+	#bar { height:6px; background:#1c2128; border-radius:3px; overflow:hidden; }
+	#fill { height:100%; width:0; background:var(--accent); transition:width .15s; }
+	#msg { color:#ff8a80; margin-top:14px; white-space:pre-wrap; }
+	canvas { display:none; outline:none; max-width:100%; }
+	footer { position:fixed; bottom:8px; left:0; right:0; text-align:center; color:var(--dim); font-size:12px; }
+	footer a { color:var(--dim); }
+</style>
+</head>
+<body>
+<div id="loader">
+	<h1>The Powder Toy [PORTED BY CHEESETIDK]</h1>
+	<div id="status">Starting…</div>
+	<div id="bar"><div id="fill"></div></div>
+	<div id="msg"></div>
+</div>
+<canvas id="canvas" class="emscripten" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+<footer>The Powder Toy is free software (GPL-3.0) · <a href="https://github.com/The-Powder-Toy/The-Powder-Toy">source</a> · <a href="LICENSE.txt">license</a></footer>
+<script>
+(async () => {
+	const $ = (id) => document.getElementById(id);
+	const setStatus = (t) => { $('status').textContent = t; };
+	const setProgress = (f) => { $('fill').style.width = Math.round(f * 100) + '%'; };
+	const fail = (t) => { setStatus('Something went wrong.'); $('msg').textContent = t; };
+
+	// The build uses threads (SharedArrayBuffer), which needs cross-origin isolation.
+	// GitHub Pages can't set those headers, so a tiny service worker adds them and the page reloads once.
+	if (!window.crossOriginIsolated) {
+		if (!('serviceWorker' in navigator) || !window.isSecureContext) {
+			return fail('This page needs HTTPS and service workers to run (cross-origin isolation is unavailable).');
+		}
+		try {
+			setStatus('Preparing…');
+			const reg = await navigator.serviceWorker.register('coi-serviceworker.js');
+			const reloaded = sessionStorage.getItem('coi-reload');
+			if (!reloaded) {
+				sessionStorage.setItem('coi-reload', '1');
+				const sw = reg.installing || reg.waiting || reg.active;
+				if (sw && sw.state !== 'activated') {
+					await new Promise((res) => sw.addEventListener('statechange', () => { if (sw.state === 'activated') res(); }));
+				}
+				location.reload();
+				return;
+			}
+			return fail('Cross-origin isolation could not be enabled. Try a normal (non-private) window, then reload.');
+		} catch (e) {
+			return fail('Service worker registration failed: ' + e);
+		}
+	}
+	sessionStorage.removeItem('coi-reload');
+
+	try {
+		setStatus('Reading manifest…');
+		const manifest = await (await fetch('manifest.json', { cache: 'no-cache' })).json();
+
+		// Download every data chunk in parallel, with combined progress.
+		const total = manifest.compressed_size;
+		const loaded = new Array(manifest.chunks.length).fill(0);
+		const update = () => { const n = loaded.reduce((a, b) => a + b, 0); setProgress(0.85 * n / total); setStatus('Downloading… ' + (n / 1048576).toFixed(1) + ' / ' + (total / 1048576).toFixed(1) + ' MB'); };
+		const parts = await Promise.all(manifest.chunks.map(async (c, i) => {
+			const res = await fetch(c.name);
+			if (!res.ok) throw new Error('Missing data chunk ' + c.name + ' (HTTP ' + res.status + ')');
+			const reader = res.body.getReader();
+			const out = new Uint8Array(c.size);
+			let off = 0;
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (off + value.length > out.length) throw new Error('Data chunk ' + c.name + ' is larger than expected');
+				out.set(value, off); off += value.length; loaded[i] = off; update();
+			}
+			if (off !== c.size) throw new Error('Data chunk ' + c.name + ' is incomplete (' + off + ' of ' + c.size + ' bytes)');
+			return out;
+		}));
+
+		const gz = new Uint8Array(total);
+		let pos = 0;
+		for (const p of parts) { gz.set(p, pos); pos += p.length; }
+
+		setStatus('Verifying…');
+		const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', gz));
+		const hex = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+		if (hex !== manifest.sha256) throw new Error('Checksum mismatch: the data chunks are damaged or from different builds.');
+
+		setStatus('Unpacking…'); setProgress(0.9);
+		const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
+		const raw = new Uint8Array(await new Response(stream).arrayBuffer());
+		const dv = new DataView(raw.buffer);
+		const jsLen = dv.getUint32(0, true), wasmLen = dv.getUint32(4, true);
+		const js = raw.subarray(8, 8 + jsLen);
+		const wasm = raw.slice(8 + jsLen, 8 + jsLen + wasmLen);
+
+		// The runtime JS also starts its worker threads, so it is handed over as a blob URL.
+		const jsUrl = URL.createObjectURL(new Blob([js], { type: 'text/javascript' }));
+		await new Promise((res, rej) => {
+			const s = document.createElement('script');
+			s.onload = res; s.onerror = () => rej(new Error('Could not start the runtime script'));
+			document.head.appendChild(s); s.src = jsUrl;
+		});
+
+		setStatus('Starting…'); setProgress(0.97);
+		const canvas = $('canvas');
+		canvas.addEventListener('webglcontextlost', (e) => { alert('WebGL context lost. You will need to reload the page.'); e.preventDefault(); }, false);
+		window.mark_presentable = () => {
+			$('loader').style.display = 'none';
+			document.querySelector('footer').style.display = 'none';
+			canvas.style.display = 'initial';
+		};
+		window.onerror = () => { setStatus('Exception thrown, see the JavaScript console'); $('loader').style.display = ''; };
+		await window.create_powder({
+			canvas,
+			wasmBinary: wasm,
+			mainScriptUrlOrBlob: jsUrl,
+			print: console.log,
+			printErr: console.log,
+		});
+	} catch (e) {
+		console.error(e);
+		fail(String(e && e.message || e));
+	}
+})();
+</script>
+</body>
+</html>
